@@ -234,6 +234,12 @@ export function recordFeedCompletion(feedStoryIds: string[]): void {
   void import("./streak-reminder")
     .then((m) => m.syncStreakReminder())
     .catch(() => undefined);
+  // Finishing the Feed on a 3+ day run is the rating-prompt moment
+  // (lib/review-prompt owns the once-per-version rule).
+  const run = runEndingAt(next, today);
+  void import("./review-prompt")
+    .then((m) => m.maybePromptReview(run))
+    .catch(() => undefined);
 }
 
 /** Accumulate playback time. Folds into state (and persists) every ~15s. */

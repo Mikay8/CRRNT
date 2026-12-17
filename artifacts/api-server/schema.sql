@@ -259,3 +259,23 @@ CREATE INDEX IF NOT EXISTS idx_analytics_events_device
   ON analytics_events(device_id);
 
 ALTER TABLE devices ADD COLUMN IF NOT EXISTS is_internal BOOLEAN NOT NULL DEFAULT FALSE;
+
+-- Migration 008 — public /v1 API usage analytics (also in
+-- migrations/008_public_api_usage.sql). One row per /v1 request for the
+-- admin Public API page. buyer_hash is a truncated SHA-256 of the RapidAPI
+-- username; IPs, query strings, and headers are never stored. The app
+-- self-heals with CREATE TABLE IF NOT EXISTS on first use, and rows older
+-- than 90 days are purged by the daily cleanup.
+CREATE TABLE IF NOT EXISTS public_api_usage (
+  id BIGSERIAL PRIMARY KEY,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  endpoint TEXT NOT NULL,
+  tier TEXT NOT NULL,
+  status_code INTEGER NOT NULL,
+  category TEXT,
+  buyer_hash TEXT,
+  response_ms INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_public_api_usage_created
+  ON public_api_usage(created_at);

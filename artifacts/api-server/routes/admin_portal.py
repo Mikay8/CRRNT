@@ -777,6 +777,9 @@ async def admin_analytics(
         r["bar_pct"] = round(r["active_users"] / max_users * 100) if max_users else 0
     top_stories = await _safe_db(db.analytics_top_stories(days=7, limit=15), [])
     devices = await _safe_db(db.analytics_devices(limit=50), [])
+    api_summary = await _safe_db(
+        db.public_api_usage_summary(), dict(_EMPTY_API_SUMMARY)
+    )
     for d in devices:
         d["short_id"] = (d["device_id"] or "")[:8]
     return templates.TemplateResponse(
@@ -789,6 +792,58 @@ async def admin_analytics(
             "series": series,
             "top_stories": top_stories,
             "devices": devices,
+            "api_summary": api_summary,
+        },
+    )
+
+
+# ── Public API analytics (/v1 usage) ──────────────────────────────────────────
+
+_EMPTY_API_SUMMARY = {
+    "requests_today": 0, "requests_7d": 0, "requests_30d": 0,
+    "buyers_7d": 0, "buyers_30d": 0, "errors_30d": 0,
+    "error_rate_30d": 0, "unauthorized_30d": 0, "avg_response_ms_7d": None,
+}
+
+
+@router.get("/api-analytics", response_class=HTMLResponse)
+async def admin_api_analytics(
+    request: Request, _: None = Depends(_verify_admin)
+):
+    """Usage of the public /v1 marketplace API: volume, unique buyers,
+    errors (including unauthorized probes), tier/endpoint/category
+    breakdowns, a 14-day series, and the last 20 requests. Renders an
+    empty state cleanly before any traffic or before the table exists
+    (the db layer self-heals the table; _safe_db covers DB outages)."""
+    summary = await _safe_db(
+        db.public_api_usage_summary(), dict(_EMPTY_API_SUMMARY)
+    )
+    series = await _safe_db(db.public_api_usage_series(days=14), [])
+    max_requests = max((r["requests"] for r in series), default=0)
+    for r in series:
+        r["bar_pct"] = (
+            round(r["requests"] / max_requests * 100) if max_requests else 0
+        )
+    breakdowns = await _safe_db(
+        db.public_api_usage_breakdowns(days=30),
+        {"by_tier": [], "by_endpoint": [], "by_category": []},
+    )
+    for rows in breakdowns.values():
+        top = max((r["requests"] for r in rows), default=0)
+        for r in rows:
+            r["bar_pct"] = round(r["requests"] / top * 100) if top else 0
+    recent = await _safe_db(db.public_api_usage_recent(limit=20), [])
+    for r in recent:
+        r["buyer_short"] = (r.get("buyer_hash") or "")[:8] or None
+    return templates.TemplateResponse(
+        request,
+        "admin/api_analytics.html",
+        {
+            "page": "api-analytics",
+            "summary": summary,
+            "series": series,
+            "breakdowns": breakdowns,
+            "recent": recent,
         },
     )
 

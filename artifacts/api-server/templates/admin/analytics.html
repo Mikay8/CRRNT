@@ -41,6 +41,19 @@
     </div>
   </div>
 
+  <!-- Public API summary strip -->
+  <a href="/admin/api-analytics" class="block bg-gray-800 border border-gray-700 rounded-xl p-4 hover:border-cyan-700 transition-colors">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div>
+        <div class="text-gray-400 text-xs font-medium uppercase tracking-wider">Public API (/v1)</div>
+        <div class="text-gray-300 text-sm mt-1">
+          {{ api_summary.requests_today }} requests today · {{ api_summary.requests_7d }} last 7 days · {{ api_summary.buyers_7d }} unique buyers (7d)
+        </div>
+      </div>
+      <div class="text-cyan-400 text-sm font-medium">View API analytics →</div>
+    </div>
+  </a>
+
   <!-- Time series -->
   <div class="bg-gray-800 border border-gray-700 rounded-xl overflow-hidden">
     <div class="px-5 py-3 border-b border-gray-700 flex flex-wrap items-center justify-between gap-3">

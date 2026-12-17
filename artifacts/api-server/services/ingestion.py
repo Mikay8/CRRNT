@@ -469,6 +469,16 @@ async def run_cleanup() -> dict[str, int]:
             await db.extend_story_expiry(story_id, days=extension_days)
             extended += 1
 
+    # Public /v1 API usage analytics retention: 90 days, same as the
+    # product analytics events. Best-effort; a purge failure must not
+    # fail story cleanup.
+    try:
+        purged = await db.purge_public_api_usage(days=90)
+        if purged:
+            log.info("Cleanup: purged %d public API usage rows", purged)
+    except Exception as exc:
+        log.warning("Public API usage purge failed: %s", exc)
+
     log.info("Cleanup: deleted=%d extended=%d", deleted, extended)
     await _write_log(0, 0, 0, "success", f"Cleanup: deleted={deleted} extended={extended}")
     return {"deleted": deleted, "extended": extended}

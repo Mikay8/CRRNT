@@ -99,6 +99,10 @@ EXCLUDED = {
     "title", "external_id", "slug", "explainers", "life_impact",
     "wallet_impact", "sentiment_label", "sentiment_score",
     "people_say", "featured_posts", "expires_at", "tts_url",
+    # Stock images are never redistributed through the paid API:
+    # Pixabay's license does not permit standalone redistribution or
+    # sublicensing to API buyers.
+    "media_url", "image_credit_name", "image_credit_url", "image_source",
 }
 
 
@@ -110,8 +114,30 @@ def test_serializer_allowlist_excludes_non_sellable_fields(client):
     assert story["display_title"] == "CRRNT headline 1"
     assert story["body_bullets"][0] == "Bullet one 1"
     assert story["source_domain"] == "publisher.example"
-    assert story["media_url"] == "https://images.example/1.jpg"
     assert story["audio_url"] == "/v1/stories/story-1/audio"
+
+
+def test_no_image_fields_in_any_tier(client):
+    # Fixture rows carry media_url/image credits; no tier may return
+    # them, and the digest must not embed image URLs either.
+    image_fields = {
+        "media_url", "image_credit_name", "image_credit_url", "image_source",
+    }
+    for plan in ("BASIC", "PRO", "ULTRA"):
+        res = client.get("/v1/stories?limit=50", headers=headers(plan))
+        assert res.status_code == 200
+        for story in res.json()["stories"]:
+            assert not (image_fields & story.keys())
+        res = client.get("/v1/brief", headers=headers(plan))
+        assert res.status_code == 200
+        for story in res.json()["stories"]:
+            assert not (image_fields & story.keys())
+        res = client.get("/v1/stories/story-1", headers=headers(plan))
+        assert res.status_code == 200
+        assert not (image_fields & res.json()["story"].keys())
+    res = client.get("/v1/digest?format=email", headers=headers("ULTRA"))
+    assert res.status_code == 200
+    assert "images.example" not in res.json()["content"]
 
 
 def test_free_tier_is_text_only_with_one_sample_audio(client):
@@ -121,7 +147,6 @@ def test_free_tier_is_text_only_with_one_sample_audio(client):
     assert body["tier"] == "free"
     assert body["window_days"] == 7
     assert len(body["stories"]) == 5
-    assert all(s["media_url"] is None for s in body["stories"])
     with_audio = [s for s in body["stories"] if s["audio_url"]]
     assert len(with_audio) == 1
     assert with_audio[0]["id"] == "story-0"

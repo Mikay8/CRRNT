@@ -2,11 +2,16 @@
 
 Read-only marketplace surface (RapidAPI first) served by a separate
 Railway service from this same codebase. It sells CRRNT's own work:
-rewritten headline, 3-bullet summary, one-liner, licensed image with
-credits, narrated audio. Publisher headlines, other people's posts,
-sentiment, and internal fields are excluded by an allowlist serializer
-(`routes/public_api.py`). No customer content is stored; usage analytics
-keep only a hashed buyer ID (see Analytics below).
+rewritten headline, 3-bullet summary, one-liner, narrated audio.
+Publisher headlines, other people's posts, sentiment, internal fields,
+and stock images are excluded by an allowlist serializer
+(`routes/public_api.py`). Images are intentionally excluded from every
+tier: stock licenses (Pixabay) allow commercial use inside a larger
+work but do not permit standalone redistribution or sublicensing to API
+buyers, so returning image URLs in a paid payload would be too close to
+redistribution. Buyers can pair the text with their own imagery. No
+customer content is stored; usage analytics keep only a hashed buyer ID
+(see Analytics below).
 
 ## Endpoints
 
@@ -26,8 +31,11 @@ for 10 minutes; a request never triggers Claude, Fish, or Grok.
 | Tier | RapidAPI plan | Price | Per response | Includes |
 | --- | --- | --- | --- | --- |
 | Free | BASIC | $0 | Top 5 | Text only, one sample story with audio, attribution required |
-| Pro | PRO | $25/mo | 20/category, 50 all | Images with credits, audio, 7-day window |
+| Pro | PRO | $25/mo | 20/category, 50 all | Full depth, audio on every story, 7-day window |
 | Business | ULTRA/MEGA | $79/mo | 20/category, 50 all | Pro plus digest formats and commercial redistribution license |
+
+No tier includes images (see the license note above); do not advertise
+images in listing copy.
 
 Request quotas (100 / 5,000 / 50,000 per month) are set on the
 marketplace plans. The plan header (`X-RapidAPI-Subscription`) is only
@@ -54,7 +62,7 @@ Environment variables to set on the public service ONLY:
   `public_api_usage` for analytics; the table self-creates on first use,
   so CREATE is needed once unless migration 008 is run manually)
 - `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_BUCKET`,
-  `S3_ENDPOINT`, `S3_REGION` (audio/image presigning)
+  `S3_ENDPOINT`, `S3_REGION` (audio presigning)
 - `RAPIDAPI_PROXY_SECRET` (from the RapidAPI provider dashboard,
   Security tab; /v1 fails closed until this is set)
 - `PORT` is provided by Railway

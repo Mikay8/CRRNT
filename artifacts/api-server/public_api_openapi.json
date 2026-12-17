@@ -36,7 +36,7 @@
           "public-api"
         ],
         "summary": "Today's curated brief",
-        "description": "The most recent day's stories across all categories.\n\nFree returns the top 5, text only, with one sample story carrying\naudio. Paid tiers return the full brief with images and audio.",
+        "description": "The most recent day's stories across all categories.\n\nFree returns the top 5, text only, with one sample story carrying\naudio. Paid tiers return the full brief with audio.",
         "operationId": "brief_v1_brief_get",
         "parameters": [
           {

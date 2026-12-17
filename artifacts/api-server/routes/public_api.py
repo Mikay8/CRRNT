@@ -1,9 +1,12 @@
 """Public /v1 API for marketplace distribution (RapidAPI first).
 
 Read-only, stateless, allowlisted. This surface sells CRRNT's own work
-(rewritten headline, 3-bullet summary, one-liner, licensed image with
-credits, narrated audio) and nothing else: publisher headlines, other
-people's posts, sentiment, and internal fields never leave through here.
+(rewritten headline, 3-bullet summary, one-liner, narrated audio) and
+nothing else: publisher headlines, other people's posts, sentiment,
+internal fields, and stock images never leave through here. Images are
+excluded deliberately: stock licenses (Pixabay) allow commercial use
+inside a larger work but do not permit standalone redistribution or
+sublicensing to API buyers, so image URLs stay out of the payload.
 
 Auth model: RapidAPI's proxy injects X-RapidAPI-Proxy-Secret (a
 per-listing secret) and X-RapidAPI-Subscription (BASIC/PRO/ULTRA/MEGA).
@@ -262,16 +265,15 @@ def serialize_story(
     """Project a story row onto the public allowlist for a tier.
 
     Free is text only (plus one sample story with audio). Paid tiers
-    add the licensed image with credits and a stable audio link that
-    redirects to a fresh presigned MP3, so buyers never cache a dead
-    signed URL.
+    add a stable audio link that redirects to a fresh presigned MP3,
+    so buyers never cache a dead signed URL. No tier includes images:
+    stock licenses do not permit redistribution through a paid API.
     """
     story_id = str(story.get("id"))
     has_audio = bool(story.get("tts_url"))
     audio_unlocked = has_audio and (
         tier is not Tier.FREE or story_id == sample_audio_id
     )
-    paid = tier is not Tier.FREE
     return {
         "id": story_id,
         "display_title": story.get("display_title"),
@@ -281,10 +283,6 @@ def serialize_story(
         "category": story.get("category"),
         "published_at": _iso(story.get("published_at")),
         "stock_note": story.get("stock_note"),
-        "media_url": story.get("media_url") if paid else None,
-        "image_credit_name": story.get("image_credit_name") if paid else None,
-        "image_credit_url": story.get("image_credit_url") if paid else None,
-        "image_source": story.get("image_source") if paid else None,
         "audio_available": has_audio,
         "audio_url": f"/v1/stories/{story_id}/audio" if audio_unlocked else None,
         "source_url": story.get("source_url"),
@@ -386,7 +384,7 @@ async def brief(
     """The most recent day's stories across all categories.
 
     Free returns the top 5, text only, with one sample story carrying
-    audio. Paid tiers return the full brief with images and audio.
+    audio. Paid tiers return the full brief with audio.
     """
     async def build() -> dict[str, Any]:
         stories = _brief_selection(await stories_loader())

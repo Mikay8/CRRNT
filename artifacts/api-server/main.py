@@ -5,6 +5,13 @@ Architecture v3:
   - Local JWT auth (bcrypt password hashing, JWT validated per-request)
   - APScheduler for daily ingestion (08:00 ET) and cleanup (03:00 ET)
   - Jinja2 admin portal at /admin (HTTP Basic Auth)
+
+Two service roles share this codebase (SERVICE_ROLE env):
+  - unset / "app" (default): the full app backend above, unchanged.
+  - "public_api": a separate Railway service for marketplace buyers.
+    Mounts only health + the read-only /v1 router, never starts the
+    scheduler (so ingestion, digest email, push, and cleanup cannot
+    double-run), and needs no admin/AI/JWT secrets. See PUBLIC_API.md.
 """
 from __future__ import annotations
 
@@ -20,13 +27,20 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from routes import health, stocks
-from routes import auth as auth_routes
-from routes import stories as stories_routes
-from routes import onboarding as onboarding_routes
-from routes import admin_portal
-from services import db, log_buffer, scheduler, metrics, rate_limit
+from routes import health, public_api
+from services import db, log_buffer, metrics, rate_limit
 from services.rate_limit import SlidingWindowLimiter
+
+SERVICE_ROLE = os.environ.get("SERVICE_ROLE", "app").strip().lower()
+PUBLIC_API_ROLE = SERVICE_ROLE == "public_api"
+
+if not PUBLIC_API_ROLE:
+    from routes import stocks
+    from routes import auth as auth_routes
+    from routes import stories as stories_routes
+    from routes import onboarding as onboarding_routes
+    from routes import admin_portal
+    from services import scheduler
 
 logging.basicConfig(
     level=logging.INFO,
@@ -38,29 +52,38 @@ log.addHandler(log_buffer.handler)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    log.info("CRRNT API v3 starting up")
+    log.info("CRRNT API starting up (role=%s)", SERVICE_ROLE)
 
     if not os.environ.get("DATABASE_URL"):
         log.warning("DATABASE_URL is not set — database calls will fail")
     else:
         await db.init_pool()
 
-    if not os.environ.get("JWT_SECRET"):
-        log.warning("JWT_SECRET is not set — auth will fail")
-
-    await scheduler.start()
+    if PUBLIC_API_ROLE:
+        # No scheduler here, ever: ingestion, digest email, push, and
+        # cleanup belong to the app service alone.
+        if not os.environ.get("RAPIDAPI_PROXY_SECRET") and \
+                os.environ.get("PUBLIC_API_ALLOW_ANONYMOUS") != "1":
+            log.warning(
+                "RAPIDAPI_PROXY_SECRET is not set — /v1 will fail closed"
+            )
+    else:
+        if not os.environ.get("JWT_SECRET"):
+            log.warning("JWT_SECRET is not set — auth will fail")
+        await scheduler.start()
 
     try:
         yield
     finally:
-        scheduler.shutdown()
+        if not PUBLIC_API_ROLE:
+            scheduler.shutdown()
         await db.close_pool()
         log.info("CRRNT API shutting down")
 
 
 app = FastAPI(
-    title="CRRNT API",
-    version="2.0.0",
+    title="CRRNT Wallet Impact News API" if PUBLIC_API_ROLE else "CRRNT API",
+    version="1.0.0" if PUBLIC_API_ROLE else "2.0.0",
     lifespan=lifespan,
 )
 
@@ -75,6 +98,11 @@ app.add_middleware(
 _general_limiter = SlidingWindowLimiter(limit=60, window=60.0)
 _expensive_limiter = SlidingWindowLimiter(limit=10, window=60.0)
 _EXPENSIVE_SEGMENTS = ("/audio", "/personalized-audio")
+# Public /v1 backstops. Marketplace quotas are the real limit; these
+# only stop abuse. Bucketed per RapidAPI buyer below, because proxy
+# traffic would otherwise share one IP bucket across all buyers.
+_public_limiter = SlidingWindowLimiter(limit=600, window=60.0)
+_public_audio_limiter = SlidingWindowLimiter(limit=120, window=60.0)
 
 
 @app.middleware("http")
@@ -86,8 +114,13 @@ async def _rate_limit_middleware(request: Request, call_next):
         return await call_next(request)
 
     is_expensive = any(seg in path for seg in _EXPENSIVE_SEGMENTS)
-    limiter = _expensive_limiter if is_expensive else _general_limiter
-    key = rate_limit.client_ip(request)
+    if path.startswith("/v1/"):
+        limiter = _public_audio_limiter if is_expensive else _public_limiter
+        buyer = request.headers.get("x-rapidapi-user", "").strip()
+        key = f"rapidapi:{buyer}" if buyer else rate_limit.client_ip(request)
+    else:
+        limiter = _expensive_limiter if is_expensive else _general_limiter
+        key = rate_limit.client_ip(request)
 
     retry_after = limiter.retry_after(key)
     if retry_after:
@@ -110,11 +143,17 @@ async def _metrics_middleware(request: Request, call_next):
     return response
 
 # ── API routes ────────────────────────────────────────────────────────────────
-app.include_router(health.router, prefix="/api")
-app.include_router(stocks.router, prefix="/api")
-app.include_router(auth_routes.router)          # already prefixed /api/auth
-app.include_router(stories_routes.router)       # already prefixed /api/stories
-app.include_router(onboarding_routes.router)    # already prefixed /api/onboarding
+if PUBLIC_API_ROLE:
+    # Healthcheck only; /api/config is app client config, not public API.
+    app.get("/api/healthz", tags=["health"])(health.healthz)
+else:
+    app.include_router(health.router, prefix="/api")
+app.include_router(public_api.router)           # already prefixed /v1
+if not PUBLIC_API_ROLE:
+    app.include_router(stocks.router, prefix="/api")
+    app.include_router(auth_routes.router)      # already prefixed /api/auth
+    app.include_router(stories_routes.router)   # already prefixed /api/stories
+    app.include_router(onboarding_routes.router)  # already prefixed /api/onboarding
 
 # ── Legacy push token endpoint (backward compat with old app installs) ────────
 from fastapi import Request
@@ -123,7 +162,6 @@ from pydantic import BaseModel
 class PushTokenBody(BaseModel):
     token: str
 
-@app.post("/api/push-token", tags=["push"])
 async def register_push_token(body: PushTokenBody) -> dict:
     try:
         from services import push
@@ -133,7 +171,6 @@ async def register_push_token(body: PushTokenBody) -> dict:
         return {"status": "ok"}
 
 
-@app.delete("/api/push-token", tags=["push"])
 async def unregister_push_token(body: PushTokenBody) -> dict:
     """In-app off switch: deletes this device's token so the server stops
     sending it pushes. Deliberately unauthenticated like registration —
@@ -163,7 +200,6 @@ class FeedbackBody(BaseModel):
     app_version: str | None = None
 
 
-@app.post("/api/feedback", tags=["feedback"])
 async def submit_feedback(body: FeedbackBody) -> dict:
     from fastapi import HTTPException
 
@@ -210,7 +246,6 @@ class MetricsDeviceBody(BaseModel):
     internal: bool = False
 
 
-@app.post("/api/metrics/install", tags=["metrics"])
 async def record_install_metric(body: MetricsInstallBody) -> dict:
     from fastapi import HTTPException
 
@@ -226,7 +261,6 @@ async def record_install_metric(body: MetricsInstallBody) -> dict:
     return {"status": "ok"}
 
 
-@app.post("/api/metrics/device", tags=["metrics"])
 async def record_device_metric(body: MetricsDeviceBody) -> dict:
     from fastapi import HTTPException
 
@@ -279,7 +313,6 @@ class MetricsEventBody(BaseModel):
     internal: bool = False
 
 
-@app.post("/api/metrics/event", tags=["metrics"])
 async def record_event_metric(body: MetricsEventBody) -> dict:
     from fastapi import HTTPException
 
@@ -306,8 +339,17 @@ async def record_event_metric(body: MetricsEventBody) -> dict:
     return {"status": "ok"}
 
 
-# ── Admin portal (Jinja2, HTTP Basic Auth) ────────────────────────────────────
-app.include_router(admin_portal.router)         # already prefixed /admin
+# App-only endpoints defined above (push, feedback, metrics) plus the
+# admin portal. None of these mount in the public_api role.
+if not PUBLIC_API_ROLE:
+    app.post("/api/push-token", tags=["push"])(register_push_token)
+    app.delete("/api/push-token", tags=["push"])(unregister_push_token)
+    app.post("/api/feedback", tags=["feedback"])(submit_feedback)
+    app.post("/api/metrics/install", tags=["metrics"])(record_install_metric)
+    app.post("/api/metrics/device", tags=["metrics"])(record_device_metric)
+    app.post("/api/metrics/event", tags=["metrics"])(record_event_metric)
+    # ── Admin portal (Jinja2, HTTP Basic Auth) ────────────────────────
+    app.include_router(admin_portal.router)     # already prefixed /admin
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ a user_id/story_id that the caller is actually allowed to touch (the JWT
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -1001,3 +1002,238 @@ async def get_recently_inserted_stories(cutoff, limit: int = 50) -> list[dict[st
     async with get_pool().acquire() as conn:
         rs = await conn.fetch(sql, cutoff, limit)
     return _rows(rs)
+
+
+# ── Public /v1 API usage analytics ────────────────────────────────────────────
+# One row per /v1 request, written fire-and-forget by
+# routes/public_api.py::usage_logging_middleware and read back only through
+# the admin portal's Public API page. Privacy: the buyer is a truncated
+# SHA-256 hash of the RapidAPI username, never the raw username; IPs, query
+# strings, and headers are never stored. Rejected requests (bad proxy
+# secret, fail-closed 503) are logged with tier='unauthorized' so probing
+# is visible. Retention: rows older than 90 days are purged by the daily
+# cleanup (services/ingestion.py::run_cleanup).
+#
+# The table self-heals: CREATE TABLE IF NOT EXISTS runs once per process
+# before the first read/write, so no manual migration step is needed in
+# prod. migrations/008_public_api_usage.sql + schema.sql carry the same DDL
+# for the record.
+
+_PUBLIC_API_USAGE_DDL = """
+CREATE TABLE IF NOT EXISTS public_api_usage (
+  id BIGSERIAL PRIMARY KEY,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  endpoint TEXT NOT NULL,
+  tier TEXT NOT NULL,
+  status_code INTEGER NOT NULL,
+  category TEXT,
+  buyer_hash TEXT,
+  response_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_public_api_usage_created
+  ON public_api_usage(created_at);
+"""
+
+_public_api_usage_ready = False
+_public_api_usage_lock = asyncio.Lock()
+
+
+async def _ensure_public_api_usage_table(conn) -> None:
+    """Create public_api_usage on first use in this process (guarded).
+
+    The flag is set only on success, so a transient DB failure retries on
+    the next request instead of disabling logging until restart."""
+    global _public_api_usage_ready
+    if _public_api_usage_ready:
+        return
+    async with _public_api_usage_lock:
+        if _public_api_usage_ready:
+            return
+        await conn.execute(_PUBLIC_API_USAGE_DDL)
+        _public_api_usage_ready = True
+
+
+async def record_public_api_usage(
+    endpoint: str,
+    tier: str,
+    status_code: int,
+    category: str | None = None,
+    buyer_hash: str | None = None,
+    response_ms: int | None = None,
+) -> None:
+    """Store one /v1 request. Callers treat this as best-effort: the
+    middleware fires it as a background task and swallows failures."""
+    async with get_pool().acquire() as conn:
+        await _ensure_public_api_usage_table(conn)
+        await conn.execute(
+            """INSERT INTO public_api_usage
+                 (endpoint, tier, status_code, category, buyer_hash,
+                  response_ms)
+               VALUES ($1, $2, $3, $4, $5, $6)""",
+            endpoint, tier, status_code, category, buyer_hash, response_ms,
+        )
+
+
+async def purge_public_api_usage(days: int = 90) -> int:
+    """Delete usage rows older than `days` (90-day retention). Returns the
+    number of rows removed. Safe before the table exists: the self-heal
+    creates it empty and the purge removes nothing."""
+    async with get_pool().acquire() as conn:
+        await _ensure_public_api_usage_table(conn)
+        result = await conn.execute(
+            "DELETE FROM public_api_usage "
+            "WHERE created_at < NOW() - ($1 || ' days')::interval",
+            str(int(days)),
+        )
+    # asyncpg returns e.g. "DELETE 42".
+    try:
+        return int(str(result).rsplit(" ", 1)[-1])
+    except (ValueError, IndexError):
+        return 0
+
+
+async def public_api_usage_summary() -> dict:
+    """Headline numbers for /admin/api-analytics. "Today" is the
+    America/New_York calendar day; 7d/30d are rolling windows, matching
+    analytics_summary. Error rate is over the last 30 days (status >= 400,
+    which includes unauthorized probes)."""
+    async with get_pool().acquire() as conn:
+        await _ensure_public_api_usage_table(conn)
+        row = await conn.fetchrow(
+            """SELECT
+                 COUNT(*) FILTER (WHERE
+                   (created_at AT TIME ZONE 'America/New_York')::date
+                     = (NOW() AT TIME ZONE 'America/New_York')::date)
+                   AS requests_today,
+                 COUNT(*) FILTER (WHERE
+                   created_at >= NOW() - INTERVAL '7 days')
+                   AS requests_7d,
+                 COUNT(*) FILTER (WHERE
+                   created_at >= NOW() - INTERVAL '30 days')
+                   AS requests_30d,
+                 COUNT(DISTINCT buyer_hash) FILTER (WHERE
+                   buyer_hash IS NOT NULL
+                   AND created_at >= NOW() - INTERVAL '7 days')
+                   AS buyers_7d,
+                 COUNT(DISTINCT buyer_hash) FILTER (WHERE
+                   buyer_hash IS NOT NULL
+                   AND created_at >= NOW() - INTERVAL '30 days')
+                   AS buyers_30d,
+                 COUNT(*) FILTER (WHERE
+                   status_code >= 400
+                   AND created_at >= NOW() - INTERVAL '30 days')
+                   AS errors_30d,
+                 COUNT(*) FILTER (WHERE
+                   tier = 'unauthorized'
+                   AND created_at >= NOW() - INTERVAL '30 days')
+                   AS unauthorized_30d,
+                 ROUND(AVG(response_ms) FILTER (WHERE
+                   created_at >= NOW() - INTERVAL '7 days'))::int
+                   AS avg_response_ms_7d
+               FROM public_api_usage"""
+        )
+    requests_30d = (row["requests_30d"] or 0) if row else 0
+    errors_30d = (row["errors_30d"] or 0) if row else 0
+    return {
+        "requests_today": (row["requests_today"] or 0) if row else 0,
+        "requests_7d": (row["requests_7d"] or 0) if row else 0,
+        "requests_30d": requests_30d,
+        "buyers_7d": (row["buyers_7d"] or 0) if row else 0,
+        "buyers_30d": (row["buyers_30d"] or 0) if row else 0,
+        "errors_30d": errors_30d,
+        "error_rate_30d": (
+            round(errors_30d / requests_30d * 100, 1) if requests_30d else 0
+        ),
+        "unauthorized_30d": (row["unauthorized_30d"] or 0) if row else 0,
+        "avg_response_ms_7d": (row["avg_response_ms_7d"] if row else None),
+    }
+
+
+async def public_api_usage_series(days: int = 14) -> list[dict]:
+    """Requests per America/New_York calendar day, oldest first, empty
+    days zero-filled (same spine pattern as analytics_series)."""
+    days = max(1, min(int(days), 90))
+    sql = f"""
+        WITH spine AS (
+          SELECT generate_series(
+            date_trunc('day', NOW() AT TIME ZONE 'America/New_York')
+              - INTERVAL '{days - 1} days',
+            date_trunc('day', NOW() AT TIME ZONE 'America/New_York'),
+            INTERVAL '1 day'
+          ) AS bucket
+        )
+        SELECT
+          to_char(s.bucket, 'Mon DD') AS label,
+          COUNT(u.id) AS requests,
+          COUNT(u.id) FILTER (WHERE u.status_code >= 400) AS errors,
+          COUNT(DISTINCT u.buyer_hash) AS buyers
+        FROM spine s
+        LEFT JOIN public_api_usage u
+          ON date_trunc('day', u.created_at AT TIME ZONE 'America/New_York')
+             = s.bucket
+        GROUP BY s.bucket
+        ORDER BY s.bucket
+    """
+    async with get_pool().acquire() as conn:
+        await _ensure_public_api_usage_table(conn)
+        rows = await conn.fetch(sql)
+    return [
+        {
+            "label": r["label"],
+            "requests": r["requests"] or 0,
+            "errors": r["errors"] or 0,
+            "buyers": r["buyers"] or 0,
+        }
+        for r in rows
+    ]
+
+
+async def public_api_usage_breakdowns(days: int = 30) -> dict[str, list[dict]]:
+    """Request counts by tier, endpoint, and category over the window,
+    most-requested first. Category covers only requests that carried a
+    valid category (the /v1/stories filter)."""
+    days = max(1, min(int(days), 365))
+    window = f"created_at >= NOW() - INTERVAL '{days} days'"
+    async with get_pool().acquire() as conn:
+        await _ensure_public_api_usage_table(conn)
+        by_tier = await conn.fetch(
+            f"""SELECT tier AS label, COUNT(*) AS requests
+                FROM public_api_usage WHERE {window}
+                GROUP BY tier ORDER BY requests DESC, tier"""
+        )
+        by_endpoint = await conn.fetch(
+            f"""SELECT endpoint AS label, COUNT(*) AS requests
+                FROM public_api_usage WHERE {window}
+                GROUP BY endpoint ORDER BY requests DESC, endpoint"""
+        )
+        by_category = await conn.fetch(
+            f"""SELECT category AS label, COUNT(*) AS requests
+                FROM public_api_usage
+                WHERE {window} AND category IS NOT NULL
+                GROUP BY category ORDER BY requests DESC, category"""
+        )
+    return {
+        "by_tier": [dict(r) for r in by_tier],
+        "by_endpoint": [dict(r) for r in by_endpoint],
+        "by_category": [dict(r) for r in by_category],
+    }
+
+
+async def public_api_usage_recent(limit: int = 20) -> list[dict]:
+    """Most recent requests, newest first, with the time pre-formatted in
+    America/New_York for the admin table. Buyer stays hashed; the page
+    shows only a short prefix."""
+    async with get_pool().acquire() as conn:
+        await _ensure_public_api_usage_table(conn)
+        rows = await conn.fetch(
+            """SELECT
+                 to_char(created_at AT TIME ZONE 'America/New_York',
+                         'Mon DD, HH24:MI') AS time_et,
+                 endpoint, tier, status_code, category, buyer_hash,
+                 response_ms
+               FROM public_api_usage
+               ORDER BY created_at DESC, id DESC
+               LIMIT $1""",
+            max(1, min(int(limit), 100)),
+        )
+    return [dict(r) for r in rows]

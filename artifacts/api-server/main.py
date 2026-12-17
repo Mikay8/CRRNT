@@ -142,6 +142,12 @@ async def _metrics_middleware(request: Request, call_next):
     metrics.record(request.method, request.url.path, response.status_code, elapsed_ms)
     return response
 
+
+# Public /v1 usage analytics (admin Public API page). Registered last so
+# it wraps the rate limiter too: auth rejections and 429s are logged, not
+# just successful calls. Fire-and-forget inside; see routes/public_api.py.
+app.middleware("http")(public_api.usage_logging_middleware)
+
 # ── API routes ────────────────────────────────────────────────────────────────
 if PUBLIC_API_ROLE:
     # Healthcheck only; /api/config is app client config, not public API.

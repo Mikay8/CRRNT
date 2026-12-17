@@ -5,7 +5,8 @@ Railway service from this same codebase. It sells CRRNT's own work:
 rewritten headline, 3-bullet summary, one-liner, licensed image with
 credits, narrated audio. Publisher headlines, other people's posts,
 sentiment, and internal fields are excluded by an allowlist serializer
-(`routes/public_api.py`). No customer data is stored.
+(`routes/public_api.py`). No customer content is stored; usage analytics
+keep only a hashed buyer ID (see Analytics below).
 
 ## Endpoints
 
@@ -49,7 +50,9 @@ Environment variables to set on the public service ONLY:
 
 - `SERVICE_ROLE=public_api` (required; without it the service would
   start the scheduler and double-run ingestion/digest/push/cleanup)
-- `DATABASE_URL` (read-only credentials preferred)
+- `DATABASE_URL` (needs read access to stories plus INSERT on
+  `public_api_usage` for analytics; the table self-creates on first use,
+  so CREATE is needed once unless migration 008 is run manually)
 - `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_BUCKET`,
   `S3_ENDPOINT`, `S3_REGION` (audio/image presigning)
 - `RAPIDAPI_PROXY_SECRET` (from the RapidAPI provider dashboard,
@@ -84,3 +87,28 @@ set it in production.
   payload as a competing API.
 - OpenAPI spec for the listing: `public_api_openapi.json` in this
   directory, generated from the app in the public_api role.
+
+## Analytics
+
+Every /v1 request is logged to the `public_api_usage` table and shown in
+the admin portal at `/admin/api-analytics` (nav: Public API): requests
+today / 7d / 30d, unique buyers, error rate, breakdowns by tier,
+endpoint, and category, a 14-day daily series, and the last 20 requests.
+A summary strip on `/admin/analytics` links to it.
+
+What is logged per request: timestamp, endpoint label
+(brief/stories/story/audio/digest), tier (free/pro/business, or
+unauthorized when auth itself failed, so probing and the fail-closed 503
+state are visible), status code, the category when a valid one was
+requested, response time in ms, and a buyer ID that is a truncated
+SHA-256 hash of the RapidAPI username. The raw username, IP address,
+query string, and headers are never stored, so unique buyers can be
+counted without keeping customer identities.
+
+Logging is fire-and-forget (`usage_logging_middleware` in
+`routes/public_api.py`, installed outermost in `main.py` so rate-limit
+429s are captured too): a logging or database failure never breaks or
+slows a response. The table self-heals with `CREATE TABLE IF NOT EXISTS`
+on first use (`services/db.py`), so no manual migration step is needed;
+`migrations/008_public_api_usage.sql` and `schema.sql` carry the same DDL
+for the record. Rows older than 90 days are purged by the daily cleanup.

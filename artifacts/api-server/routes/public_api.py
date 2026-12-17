@@ -8,9 +8,11 @@ people's posts, sentiment, and internal fields never leave through here.
 Auth model: RapidAPI's proxy injects X-RapidAPI-Proxy-Secret (a
 per-listing secret) and X-RapidAPI-Subscription (BASIC/PRO/ULTRA/MEGA).
 The plan header is only trusted when the secret matches, otherwise any
-caller could fake a paid plan with curl. No customer data is stored;
-the RapidAPI username is used only as an in-memory rate-limit bucket
-key (see main.py) and is never persisted.
+caller could fake a paid plan with curl. Usage analytics store one row
+per request (endpoint, tier, status, valid category, response time) with
+the buyer as a truncated SHA-256 hash of the RapidAPI username; the raw
+username, IPs, query strings, and headers are never persisted. See
+usage_logging_middleware below and /admin/api-analytics.
 
 Responses are cached in memory with a short TTL. Stories change once a
 day at ingestion, so a request here never triggers Claude, Fish, or
@@ -24,6 +26,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -100,6 +103,110 @@ async def resolve_tier(
         raise HTTPException(status_code=403, detail="Invalid proxy secret")
     plan = (x_rapidapi_subscription or "BASIC").upper()
     return _PLAN_TO_TIER.get(plan, Tier.FREE)
+
+
+# ── Usage analytics logging ──────────────────────────────────────────
+# One row per /v1 request for /admin/api-analytics, written
+# fire-and-forget so logging can never break or slow a response.
+# Privacy: buyer is a truncated SHA-256 of the RapidAPI username; the
+# raw username, IP, query string, and headers are never stored. The
+# category is recorded only when it is a valid category value, so no
+# arbitrary caller text lands in the table. Rejected requests (bad
+# proxy secret, fail-closed 503, rate-limit 429) are logged with
+# tier="unauthorized" when auth itself failed, so probing is visible.
+
+# Injectable for tests; signature matches db.record_public_api_usage.
+usage_recorder: Callable[..., Awaitable[None]] = db.record_public_api_usage
+_pending_usage_tasks: set[asyncio.Task] = set()
+
+_STORY_PATH_RE = re.compile(r"^/v1/stories/[^/]+$")
+_AUDIO_PATH_RE = re.compile(r"^/v1/stories/[^/]+/audio$")
+
+
+def hash_buyer(username: Optional[str]) -> Optional[str]:
+    """Truncated SHA-256 of the RapidAPI username, or None. Enough to
+    count unique buyers and spot repeat callers, useless for recovering
+    the username."""
+    name = (username or "").strip()
+    if not name:
+        return None
+    return hashlib.sha256(name.encode()).hexdigest()[:16]
+
+
+def _endpoint_label(path: str) -> str:
+    if path == "/v1/brief":
+        return "brief"
+    if path == "/v1/stories":
+        return "stories"
+    if path == "/v1/digest":
+        return "digest"
+    if _AUDIO_PATH_RE.match(path):
+        return "audio"
+    if _STORY_PATH_RE.match(path):
+        return "story"
+    return "other"
+
+
+def _tier_label(request: Request) -> str:
+    """The caller's tier for logging, mirroring resolve_tier's trust
+    rules without raising: the plan header counts only when the proxy
+    secret matches (or anonymous dev mode is on). Anything else is
+    "unauthorized", including the fail-closed unconfigured state."""
+    expected = os.environ.get("RAPIDAPI_PROXY_SECRET", "")
+    plan = (request.headers.get("x-rapidapi-subscription") or "BASIC").upper()
+    if not expected:
+        if os.environ.get("PUBLIC_API_ALLOW_ANONYMOUS") == "1":
+            return _PLAN_TO_TIER.get(plan, Tier.FREE).value
+        return "unauthorized"
+    provided = request.headers.get("x-rapidapi-proxy-secret") or ""
+    if not hmac.compare_digest(provided, expected):
+        return "unauthorized"
+    return _PLAN_TO_TIER.get(plan, Tier.FREE).value
+
+
+async def _record_usage_safely(**fields: Any) -> None:
+    try:
+        await usage_recorder(**fields)
+    except Exception as exc:  # logging must never break a response
+        log.debug("Public API usage logging failed: %s", exc)
+
+
+def _schedule_usage_log(request: Request, status_code: int, started: float) -> None:
+    category = request.query_params.get("category")
+    fields = {
+        "endpoint": _endpoint_label(request.url.path),
+        "tier": _tier_label(request),
+        "status_code": status_code,
+        "category": category if category in ALLOWED_CATEGORIES else None,
+        "buyer_hash": hash_buyer(request.headers.get("x-rapidapi-user")),
+        "response_ms": int(round((time.monotonic() - started) * 1000)),
+    }
+    try:
+        task = asyncio.get_running_loop().create_task(
+            _record_usage_safely(**fields)
+        )
+    except RuntimeError:
+        return  # no running loop; nothing sensible to do
+    # Keep a strong reference so the task is not garbage-collected
+    # mid-write; it removes itself when done.
+    _pending_usage_tasks.add(task)
+    task.add_done_callback(_pending_usage_tasks.discard)
+
+
+async def usage_logging_middleware(request: Request, call_next):
+    """Log every /v1 request (installed in main.py, outermost, so
+    rate-limit 429s and auth rejections are captured too). Non-/v1
+    traffic passes through untouched."""
+    if not request.url.path.startswith("/v1/"):
+        return await call_next(request)
+    started = time.monotonic()
+    try:
+        response = await call_next(request)
+    except Exception:
+        _schedule_usage_log(request, 500, started)
+        raise
+    _schedule_usage_log(request, response.status_code, started)
+    return response
 
 
 # ── Data access (injectable for tests) ───────────────────────────────
@@ -246,6 +353,31 @@ def _respond(request: Request, etag: str, payload: dict[str, Any]) -> JSONRespon
 
 # ── Endpoints ────────────────────────────────────────────────────────
 
+def _brief_selection(stories: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Today's brief: stories from the most recent day in the window.
+
+    Shared by /v1/brief and /v1/digest so the digest is a daily brief
+    (roughly 6-8 stories), never the whole 7-day window. A thin day
+    (fewer than 3 fresh stories) falls back to the full window so the
+    brief is still usable."""
+    if not stories:
+        return stories
+
+    def _when(s: dict[str, Any]) -> Optional[datetime]:
+        raw = s.get("published_at") or s.get("created_at")
+        if isinstance(raw, datetime):
+            return raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+        return None
+
+    dated = [(s, _when(s)) for s in stories]
+    newest = max((w for _, w in dated if w), default=None)
+    if newest is None:
+        return stories
+    cutoff = newest - timedelta(hours=24)
+    todays = [s for s, w in dated if w is None or w >= cutoff]
+    return todays if len(todays) >= 3 else stories
+
+
 @router.get("/brief", summary="Today's curated brief")
 async def brief(
     request: Request,
@@ -257,20 +389,7 @@ async def brief(
     audio. Paid tiers return the full brief with images and audio.
     """
     async def build() -> dict[str, Any]:
-        stories = await stories_loader()
-        if stories:
-            def _when(s: dict[str, Any]) -> Optional[datetime]:
-                raw = s.get("published_at") or s.get("created_at")
-                if isinstance(raw, datetime):
-                    return raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
-                return None
-            dated = [(s, _when(s)) for s in stories]
-            newest = max((w for _, w in dated if w), default=None)
-            if newest is not None:
-                cutoff = newest - timedelta(hours=24)
-                todays = [s for s, w in dated if w is None or w >= cutoff]
-                # A thin day should still return a usable brief.
-                stories = todays if len(todays) >= 3 else stories
+        stories = _brief_selection(await stories_loader())
         cap = TIER_CAPS[tier]["all"]
         sample_id = _sample_audio_id(stories)
         page = stories[:cap]
@@ -415,7 +534,10 @@ async def digest(
         )
 
     async def build() -> dict[str, Any]:
-        rows = await stories_loader()
+        # Same selection as /v1/brief: today's brief, not the whole
+        # 7-day window (live testing caught the digest returning all
+        # 43 window stories).
+        rows = _brief_selection(await stories_loader())
         page = rows[: TIER_CAPS[tier]["all"]]
         serialized = [serialize_story(s, tier) for s in page]
         return {

@@ -1092,6 +1092,92 @@ async def purge_public_api_usage(days: int = 90) -> int:
         return 0
 
 
+# ── Public /v1 summarize monthly caps ────────────────────────────────────────
+# POST /v1/summarize costs real model tokens per call, so each buyer has
+# a monthly cap by tier (Free 5, Pro 300, Business 1500), enforced here
+# with an atomic reserve-before-call: the counter increments only when
+# it is below the cap, and the endpoint releases the slot if generation
+# fails, so a failed summary never counts. Only the hashed buyer ID,
+# month (YYYY-MM, America/New_York), and count are stored; submitted
+# text and generated summaries are never persisted anywhere.
+# Self-healing DDL like public_api_usage above;
+# migrations/009_public_api_summarize_usage.sql + schema.sql mirror it.
+
+_PUBLIC_API_SUMMARIZE_DDL = """
+CREATE TABLE IF NOT EXISTS public_api_summarize_usage (
+  buyer_hash TEXT NOT NULL,
+  month TEXT NOT NULL,
+  count INTEGER NOT NULL DEFAULT 0,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (buyer_hash, month)
+);
+"""
+
+_public_api_summarize_ready = False
+_public_api_summarize_lock = asyncio.Lock()
+
+
+async def _ensure_public_api_summarize_table(conn) -> None:
+    global _public_api_summarize_ready
+    if _public_api_summarize_ready:
+        return
+    async with _public_api_summarize_lock:
+        if _public_api_summarize_ready:
+            return
+        await conn.execute(_PUBLIC_API_SUMMARIZE_DDL)
+        _public_api_summarize_ready = True
+
+
+async def reserve_summarize_slot(
+    buyer_hash: str, month: str, cap: int
+) -> int | None:
+    """Atomically take one summarize slot for this buyer/month.
+
+    Returns the new used count, or None when the cap is already
+    reached (nothing incremented). The single upsert with a WHERE on
+    the conflict update is what makes concurrent requests safe: two
+    calls racing for the last slot cannot both pass."""
+    async with get_pool().acquire() as conn:
+        await _ensure_public_api_summarize_table(conn)
+        row = await conn.fetchrow(
+            """INSERT INTO public_api_summarize_usage
+                 (buyer_hash, month, count, updated_at)
+               VALUES ($1, $2, 1, NOW())
+               ON CONFLICT (buyer_hash, month) DO UPDATE
+                 SET count = public_api_summarize_usage.count + 1,
+                     updated_at = NOW()
+                 WHERE public_api_summarize_usage.count < $3
+               RETURNING count""",
+            buyer_hash, month, cap,
+        )
+    return int(row["count"]) if row else None
+
+
+async def release_summarize_slot(buyer_hash: str, month: str) -> None:
+    """Give back a reserved slot after a failed summary. Floors at 0
+    so a double release can never mint extra summaries."""
+    async with get_pool().acquire() as conn:
+        await _ensure_public_api_summarize_table(conn)
+        await conn.execute(
+            """UPDATE public_api_summarize_usage
+               SET count = GREATEST(count - 1, 0), updated_at = NOW()
+               WHERE buyer_hash = $1 AND month = $2""",
+            buyer_hash, month,
+        )
+
+
+async def get_summarize_usage(buyer_hash: str, month: str) -> int:
+    """Current used count for this buyer/month (0 when no row yet)."""
+    async with get_pool().acquire() as conn:
+        await _ensure_public_api_summarize_table(conn)
+        row = await conn.fetchrow(
+            """SELECT count FROM public_api_summarize_usage
+               WHERE buyer_hash = $1 AND month = $2""",
+            buyer_hash, month,
+        )
+    return int(row["count"]) if row else 0
+
+
 async def public_api_usage_summary() -> dict:
     """Headline numbers for /admin/api-analytics. "Today" is the
     America/New_York calendar day; 7d/30d are rolling windows, matching

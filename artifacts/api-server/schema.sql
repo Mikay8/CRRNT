@@ -279,3 +279,17 @@ CREATE TABLE IF NOT EXISTS public_api_usage (
 
 CREATE INDEX IF NOT EXISTS idx_public_api_usage_created
   ON public_api_usage(created_at);
+
+-- Migration 009 — public /v1 summarize monthly caps (also in
+-- migrations/009_public_api_summarize_usage.sql). One counter row per
+-- hashed buyer per month (YYYY-MM, America/New_York): Free 5, Pro 300,
+-- Business 1500 summaries. Submitted text and generated summaries are
+-- never stored. The app self-heals with CREATE TABLE IF NOT EXISTS on
+-- first use.
+CREATE TABLE IF NOT EXISTS public_api_summarize_usage (
+  buyer_hash TEXT NOT NULL,
+  month TEXT NOT NULL,
+  count INTEGER NOT NULL DEFAULT 0,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (buyer_hash, month)
+);

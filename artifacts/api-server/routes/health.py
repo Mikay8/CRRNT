@@ -16,6 +16,14 @@ async def healthz() -> dict[str, str]:
     return {"status": "ok"}
 
 
+# HEAD included explicitly: RapidAPI's health checker probes with HEAD
+# and marked the listing's health check FAILURE when it got a 405.
+# Separate handler so OpenAPI operation IDs stay unique.
+@router.head("/healthz")
+async def healthz_head() -> dict[str, str]:
+    return {"status": "ok"}
+
+
 @router.get("/config", tags=["config"])
 async def app_config() -> dict[str, int]:
     """Public client config the app enforces locally.

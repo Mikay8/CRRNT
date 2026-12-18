@@ -1,7 +1,7 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "CRRNT Wallet Impact News API",
+    "title": "Daily News Summary API by CRRNT",
     "version": "1.0.0"
   },
   "paths": {
@@ -23,6 +23,29 @@
                   },
                   "type": "object",
                   "title": "Response Healthz Api Healthz Get"
+                }
+              }
+            }
+          }
+        }
+      },
+      "head": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Healthz Head",
+        "operationId": "healthz_head_api_healthz_head",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object",
+                  "title": "Response Healthz Head Api Healthz Head"
                 }
               }
             }
@@ -403,6 +426,96 @@
           }
         }
       }
+    },
+    "/v1/summarize": {
+      "post": {
+        "tags": [
+          "public-api"
+        ],
+        "summary": "Summarize a submitted news story",
+        "description": "Summarize buyer-submitted story text in the CRRNT format.\n\nBody: `text` (required, 100 to 10,000 characters) and optional\n`title` (max 300 characters). Returns display_title, exactly 3\nplain-English bullets, a wallet/life one_liner, category, and a\nstock_note only when a ticker genuinely applies. Typical latency\nis 2 to 4 seconds; this endpoint generates fresh text instead of\nserving the cache. Submitted text and the summary are not stored.\nMonthly caps: Free 5, Pro 300, Business 1,500 summaries.",
+        "operationId": "summarize_v1_summarize_post",
+        "parameters": [
+          {
+            "name": "x-rapidapi-user",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Rapidapi-User"
+            }
+          },
+          {
+            "name": "x-rapidapi-proxy-secret",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Rapidapi-Proxy-Secret"
+            }
+          },
+          {
+            "name": "x-rapidapi-subscription",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Rapidapi-Subscription"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SummarizeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -419,6 +532,30 @@
         },
         "type": "object",
         "title": "HTTPValidationError"
+      },
+      "SummarizeRequest": {
+        "properties": {
+          "title": {
+            "anyOf": [
+              {},
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "text": {
+            "anyOf": [
+              {},
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Text"
+          }
+        },
+        "type": "object",
+        "title": "SummarizeRequest"
       },
       "ValidationError": {
         "properties": {

@@ -11,7 +11,9 @@ Two service roles share this codebase (SERVICE_ROLE env):
   - "public_api": a separate Railway service for marketplace buyers.
     Mounts only health + the read-only /v1 router, never starts the
     scheduler (so ingestion, digest email, push, and cleanup cannot
-    double-run), and needs no admin/AI/JWT secrets. See PUBLIC_API.md.
+    double-run), and needs no admin/JWT secrets. Its one AI secret is
+    ANTHROPIC_API_KEY for POST /v1/summarize (503 until set; the read
+    endpoints work without it). See PUBLIC_API.md.
 """
 from __future__ import annotations
 
@@ -82,7 +84,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="CRRNT Wallet Impact News API" if PUBLIC_API_ROLE else "CRRNT API",
+    title="Daily News Summary API by CRRNT" if PUBLIC_API_ROLE else "CRRNT API",
     version="1.0.0" if PUBLIC_API_ROLE else "2.0.0",
     lifespan=lifespan,
 )
@@ -103,6 +105,9 @@ _EXPENSIVE_SEGMENTS = ("/audio", "/personalized-audio")
 # traffic would otherwise share one IP bucket across all buyers.
 _public_limiter = SlidingWindowLimiter(limit=600, window=60.0)
 _public_audio_limiter = SlidingWindowLimiter(limit=120, window=60.0)
+# Summarize generates fresh text at real model cost: 20/min per buyer,
+# on top of the monthly tier caps in routes/public_api.py.
+_public_summarize_limiter = SlidingWindowLimiter(limit=20, window=60.0)
 
 
 @app.middleware("http")
@@ -115,7 +120,12 @@ async def _rate_limit_middleware(request: Request, call_next):
 
     is_expensive = any(seg in path for seg in _EXPENSIVE_SEGMENTS)
     if path.startswith("/v1/"):
-        limiter = _public_audio_limiter if is_expensive else _public_limiter
+        if path == "/v1/summarize":
+            limiter = _public_summarize_limiter
+        elif is_expensive:
+            limiter = _public_audio_limiter
+        else:
+            limiter = _public_limiter
         buyer = request.headers.get("x-rapidapi-user", "").strip()
         key = f"rapidapi:{buyer}" if buyer else rate_limit.client_ip(request)
     else:
@@ -151,7 +161,9 @@ app.middleware("http")(public_api.usage_logging_middleware)
 # ── API routes ────────────────────────────────────────────────────────────────
 if PUBLIC_API_ROLE:
     # Healthcheck only; /api/config is app client config, not public API.
+    # HEAD too: RapidAPI's health checker probes with HEAD.
     app.get("/api/healthz", tags=["health"])(health.healthz)
+    app.head("/api/healthz", tags=["health"])(health.healthz_head)
 else:
     app.include_router(health.router, prefix="/api")
 app.include_router(public_api.router)           # already prefixed /v1

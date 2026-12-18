@@ -648,10 +648,14 @@ async def _call_claude_summarize(title: str, text: str) -> str:
         f"Story text:\n{text}"
     )
     try:
+        # No temperature argument: the deployed Anthropic SDK rejects
+        # it with a TypeError (same bug that silently disabled ranking
+        # and social sentiment, 2026-11-05; see services/ranking.py).
+        # It 502'd every summarize call in production, 2026-12-18.
+        # Do not re-add it.
         msg = await client.messages.create(
             model=SUMMARIZE_MODEL,
             max_tokens=SUMMARIZE_MAX_TOKENS,
-            temperature=0,
             system=_SUMMARIZE_SYSTEM_PROMPT,
             messages=[{"role": "user", "content": user}],
         )

@@ -42,8 +42,9 @@ characters) and returns `display_title`, exactly 3 plain-English
 plus `tier`, `summaries_used`, `summaries_limit`,
 `summaries_remaining`, and `month`. Text only in v1: no URL fetching.
 
-Each summary costs real model tokens (Claude Haiku, temperature 0,
-15-second timeout, no retries), so summaries have their own monthly
+Each summary costs real model tokens (Claude Haiku, 15-second SDK
+timeout, no retries, hard 20-second total deadline), so summaries
+have their own monthly
 caps per buyer on top of the marketplace request quota: **Free 5,
 Pro 300, Business 1,500** per calendar month (America/New_York),
 enforced server-side by hashed buyer ID
@@ -54,7 +55,11 @@ before the model call and released on any failure, so a failed
 summary (502) never counts. Cap exceeded returns 429 with
 used/limit/remaining and the reset date. Rate limit is 20/minute per
 buyer. Typical latency is 2 to 4 seconds; this endpoint generates
-fresh text instead of serving the cache.
+fresh text instead of serving the cache. A hard 20-second total
+deadline bounds generation: if the model has not answered by then,
+the request fails fast with 502 and, like any failure, does not count
+against the cap. Model-call duration and outcome are logged (never
+the submitted content) so slow upstreams are visible in Railway logs.
 
 No-storage posture: CRRNT does not store submitted stories or the
 generated summaries: no database row, no cache, no log line carries

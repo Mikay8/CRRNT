@@ -270,6 +270,36 @@ def test_submitted_text_not_stored_or_logged(client, counter, monkeypatch):
     assert MARKER not in json.dumps(public_api._cache, default=str)
 
 
+def test_claude_call_passes_no_temperature_kwarg(monkeypatch):
+    """Regression: the deployed Anthropic SDK rejects a temperature
+    kwarg with TypeError (ranking/social-sentiment bug, 2026-11-05).
+    _call_claude_summarize shipped with temperature=0 and 502'd every
+    production summarize call (2026-12-18). The real call must omit it."""
+    import asyncio
+    from types import SimpleNamespace
+
+    captured = {}
+
+    class FakeMessages:
+        async def create(self, **kwargs):
+            captured.update(kwargs)
+            block = SimpleNamespace(type="text", text=GOOD_JSON)
+            return SimpleNamespace(content=[block])
+
+    fake_client = SimpleNamespace(messages=FakeMessages())
+    monkeypatch.setattr(
+        public_api, "_get_anthropic_client", lambda: fake_client
+    )
+
+    result = asyncio.run(
+        public_api._call_claude_summarize("Bus fares", STORY_TEXT)
+    )
+    assert result == GOOD_JSON
+    assert "temperature" not in captured
+    assert captured["model"] == public_api.SUMMARIZE_MODEL
+    assert captured["max_tokens"] == public_api.SUMMARIZE_MAX_TOKENS
+
+
 def test_head_healthz(client):
     assert client.get("/api/healthz").status_code == 200
     assert client.get("/api/healthz").json() == {"status": "ok"}

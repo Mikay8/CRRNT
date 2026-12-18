@@ -576,6 +576,11 @@ SUMMARIZE_CAPS: dict[Tier, int] = {
 SUMMARIZE_MODEL = "claude-haiku-4-5"  # same model as services/enrichment.py
 SUMMARIZE_MAX_TOKENS = 350
 SUMMARIZE_TIMEOUT_SECONDS = 15.0
+# Hard total deadline around generation. The SDK timeout alone did not
+# cap total elapsed time in production (one call held a gateway
+# request for 43.5s on 2026-12-18 while normal latency is ~2.5s), so
+# a slow upstream now fails fast as an uncounted 502 instead.
+SUMMARIZE_DEADLINE_SECONDS = 20.0
 SUMMARIZE_TEXT_MIN = 100
 SUMMARIZE_TEXT_MAX = 10_000
 SUMMARIZE_TITLE_MAX = 300
@@ -683,6 +688,41 @@ summarize_releaser: Callable[..., Awaitable[None]] = (
 summarize_usage_getter: Callable[..., Awaitable[int]] = (
     db.get_summarize_usage
 )
+
+
+async def _run_summarize_generator(title: str, text: str) -> str:
+    """Run generation under a hard total deadline and log duration.
+
+    wait_for cancels the generator task on timeout, so no orphan model
+    call keeps running (or counting) after the 502. Logs carry duration
+    and outcome/exception type only, never submitted content.
+    """
+    started = time.monotonic()
+    try:
+        raw = await asyncio.wait_for(
+            summarize_generator(title, text),
+            timeout=SUMMARIZE_DEADLINE_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        log.warning(
+            "Summarize model call timed out after %d ms "
+            "(deadline %.1fs)",
+            int((time.monotonic() - started) * 1000),
+            SUMMARIZE_DEADLINE_SECONDS,
+        )
+        raise SummarizeUpstreamError from None
+    except Exception as exc:
+        log.warning(
+            "Summarize model call failed after %d ms: %s",
+            int((time.monotonic() - started) * 1000),
+            type(exc).__name__,
+        )
+        raise
+    log.info(
+        "Summarize model call succeeded in %d ms",
+        int((time.monotonic() - started) * 1000),
+    )
+    return raw
 
 
 def _parse_summary(raw: str) -> dict[str, Any]:
@@ -842,7 +882,9 @@ async def summarize(
         )
 
     try:
-        summary = _parse_summary(await summarize_generator(title, text))
+        summary = _parse_summary(
+            await _run_summarize_generator(title, text)
+        )
     except Exception:
         # Failure never counts: release the reserved slot, then 502.
         # The submitted text is not echoed in the error or the log.

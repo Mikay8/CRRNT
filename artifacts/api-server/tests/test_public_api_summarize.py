@@ -7,10 +7,12 @@ the monthly-cap counter are mocked in memory.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -197,6 +199,36 @@ def test_upstream_failure_502_and_cap_released(client, counter, monkeypatch):
 
     monkeypatch.setattr(public_api, "summarize_generator", failing_generator)
     assert post(client, "PRO").status_code == 502
+    month = public_api._summarize_month()[0]
+    key = (public_api.hash_buyer("buyer-one"), month)
+    assert counter.counts[key] == 0
+
+
+def test_slow_generator_hits_deadline_502_and_cap_released(
+    client, counter, monkeypatch
+):
+    cancelled = []
+
+    async def slow_generator(title, text):
+        try:
+            await asyncio.sleep(1)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+        return GOOD_JSON
+
+    monkeypatch.setattr(public_api, "summarize_generator", slow_generator)
+    monkeypatch.setattr(public_api, "SUMMARIZE_DEADLINE_SECONDS", 0.05)
+    started = time.monotonic()
+    res = post(client, "BASIC")
+    elapsed = time.monotonic() - started
+    assert res.status_code == 502
+    assert MARKER not in res.text
+    # Failed fast at the deadline, not after the generator's 1s sleep,
+    # and cancellation propagated into the generator task.
+    assert elapsed < 0.5
+    assert cancelled == [True]
+    # Timeout never counts: the buyer still has all 5.
     month = public_api._summarize_month()[0]
     key = (public_api.hash_buyer("buyer-one"), month)
     assert counter.counts[key] == 0
